@@ -1,75 +1,182 @@
+import re
 import subprocess
 import uuid
-
 from pathlib import Path
+import threading
+import queue
+import os
+import signal
+from app.services.progress_service import update_progress
+from app.services.progress_service import is_cancelled
 
 FACEFUSION_PATH = Path("/home/doriamedinarojascarla/facefusion")
 PYTHON_EXECUTABLE = "python3"
-
 BASE_DIR = Path(__file__).resolve().parents[2]
-
-unique_id = str(uuid.uuid4())
-OUTPUT_VIDEO = BASE_DIR / "storage" / "outputs" / f"result_{unique_id}.mp4"
 
 
 def run_facefusion(
     source_image: str,
     target_video: str,
-):  
-    OUTPUT_VIDEO.parent.mkdir(parents=True, exist_ok=True)
+    progress_id: str | None = None,
+):
+    output_video = (
+        BASE_DIR / "storage" / "outputs" / f"result_{uuid.uuid4()}.mp4"
+    )
+    output_video.parent.mkdir(parents=True, exist_ok=True)
 
     command = [
         PYTHON_EXECUTABLE,
         str(FACEFUSION_PATH / "facefusion.py"),
         "headless-run",
-        "-s",
-        source_image,
-        "-t",
-        target_video,
-        "-o",
-        str(OUTPUT_VIDEO),
-         "--processors", "face_swapper",
+        "-s", source_image,
+        "-t", target_video,
+        "-o", str(output_video),
+        "--processors", "face_swapper",
         "--face-swapper-model", "ghost_1_256",
         "--face-enhancer-model", "gfpgan_1.4",
         "--face-enhancer-blend", "80",
+        "--log-level", "info",
     ]
-    print("Comando:")
-    print(command)
-    result = subprocess.run(
+
+    print("Iniciando FaceFusion:", command)
+
+    process = subprocess.Popen(
         command,
-        cwd=FACEFUSION_PATH,
-        capture_output=True,
-        text=True
+        cwd=str(FACEFUSION_PATH),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
     )
 
-    print("RETURN CODE:", result.returncode)
-    print("STDOUT:")
-    print(result.stdout)
-    print("STDERR:")
-    print(result.stderr)
+    if progress_id and is_cancelled(progress_id):
+        process.terminate()
+        process.wait()
 
-    if result.returncode != 0:
-        raise Exception(result.stderr)
+        if output_video.exists():
+            output_video.unlink()
 
-    import os
+        raise RuntimeError("Generación cancelada por el usuario")
 
-    final_output = str(OUTPUT_VIDEO).replace(".mp4", "_final.mp4")
+    current_line = ""
+    output_queue = queue.Queue()
 
-    subprocess.run([
-        "ffmpeg",
-        "-y",
-        "-i", str(OUTPUT_VIDEO),
-        "-i", target_video,
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-shortest",
-        final_output
-    ])
+    def read_output():
+        try:
+            while True:
+                char = process.stdout.read(1)
+                if char == "":
+                    break
+                output_queue.put(char)
+        finally:
+            output_queue.put(None)
 
-    import os
-    print("FINAL:", final_output)
-    print("EXISTE FINAL?:", os.path.exists(final_output))
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
 
-    return final_output
+    try:
+        while True:
+            if progress_id and is_cancelled(progress_id):
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                except ProcessLookupError:
+                    pass
+
+                if output_video.exists():
+                    output_video.unlink()
+                raise RuntimeError("Generación cancelada por el usuario")
+            try:
+                char = output_queue.get(timeout=0.2)
+            except queue.Empty:
+                if process.poll() is not None and not reader.is_alive():
+                    break
+                continue
+
+            if char is None:
+                break
+
+            if char not in ("\r", "\n"):
+                current_line += char
+                continue
+
+            line = current_line
+            current_line = ""
+
+            if line:
+                print("FaceFusion:", line, flush=True)
+
+                if progress_id:
+                    match = re.search(r"(\d{1,3})%", line)
+                    if match and (
+                        "frame" in line.lower()
+                        or "processing" in line.lower()
+                    ):
+                        frame_percent = min(100, int(match.group(1)))
+                        overall_percent = 5 + int(frame_percent * 0.50)
+                        update_progress(
+                            progress_id,
+                            overall_percent,
+                            f"Procesando video: {frame_percent}% de fotogramas",
+                        )
+
+        if current_line:
+            print("FaceFusion:", current_line, flush=True)
+    finally:
+        process.stdout.close()
+        reader.join(timeout=1)
+
+    return_code = process.wait()
+
+    if return_code != 0:
+        if output_video.exists():
+            output_video.unlink()
+
+        raise RuntimeError(
+            f"FaceFusion terminó con código de error {return_code}"
+        )
+
+    final_output = output_video.with_name(
+        f"{output_video.stem}_final.mp4"
+    )
+
+    if progress_id:
+        update_progress(
+            progress_id, 95, "Uniendo el video con el audio"
+        )
+
+    merge_result = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i", str(output_video),
+            "-i", target_video,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-shortest",
+            str(final_output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if merge_result.returncode != 0:
+        raise RuntimeError(
+            f"Error al unir video y audio: {merge_result.stderr}"
+        )
+
+    if not final_output.exists():
+        raise RuntimeError("No se encontró el video final generado")
+
+    print("Video final:", final_output, flush=True)
+
+    if output_video.exists():
+        output_video.unlink()
+
+    return str(final_output)
