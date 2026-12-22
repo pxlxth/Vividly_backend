@@ -1,3 +1,4 @@
+import shutil
 import re
 import subprocess
 import uuid
@@ -6,6 +7,7 @@ import threading
 import queue
 import os
 import signal
+import time
 from app.services.progress_service import update_progress
 from app.services.progress_service import is_cancelled
 
@@ -14,15 +16,18 @@ PYTHON_EXECUTABLE = "python3"
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
-def run_facefusion(
+def _run_facefusion(
     source_image: str,
     target_video: str,
     progress_id: str | None = None,
 ):
+    job_uuid = uuid.uuid4()
     output_video = (
-        BASE_DIR / "storage" / "outputs" / f"result_{uuid.uuid4()}.mp4"
+        BASE_DIR / "storage" / "outputs" / f"result_{job_uuid}.mp4"
     )
     output_video.parent.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(f"/dev/shm/ff_{job_uuid}")
+    temp_dir.mkdir(parents=True, exist_ok=True)
 
     command = [
         PYTHON_EXECUTABLE,
@@ -31,14 +36,24 @@ def run_facefusion(
         "-s", source_image,
         "-t", target_video,
         "-o", str(output_video),
-        "--processors", "face_swapper",
-        "--face-swapper-model", "ghost_1_256",
+        "--processors", "face_swapper", "face_enhancer",
+        "--face-swapper-model", "ghost_3_256",
         "--face-enhancer-model", "gfpgan_1.4",
-        "--face-enhancer-blend", "80",
+        "--face-enhancer-blend", "70",
+        "--face-mask-types", "region",
+        "--face-mask-regions", "skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip",
+        "--face-mask-blur", "0.2",
+        "--face-mask-padding", "-15", "0", "0", "0",
+        "--execution-thread-count", "4",
+        "--execution-providers", "cuda",
+        "--temp-path", str(temp_dir),
         "--log-level", "info",
     ]
 
-    print("Iniciando FaceFusion:", command)
+    total_start = time.perf_counter()
+    facefusion_start = time.perf_counter()
+
+    print("Iniciando FaceFusion:", command, flush=True)
 
     process = subprocess.Popen(
         command,
@@ -129,8 +144,12 @@ def run_facefusion(
     finally:
         process.stdout.close()
         reader.join(timeout=1)
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
     return_code = process.wait()
+
+    facefusion_elapsed = time.perf_counter() - facefusion_start
+    print(f"TIEMPO FACEFUSION: {facefusion_elapsed:.2f} segundos", flush=True)
 
     if return_code != 0:
         if output_video.exists():
@@ -149,6 +168,7 @@ def run_facefusion(
             progress_id, 95, "Uniendo el video con el audio"
         )
 
+    merge_start = time.perf_counter()
     merge_result = subprocess.run(
         [
             "ffmpeg",
@@ -165,6 +185,8 @@ def run_facefusion(
         capture_output=True,
         text=True,
     )
+    merge_elapsed = time.perf_counter() - merge_start
+    print(f"TIEMPO FFMPEG: {merge_elapsed:.2f} segundos", flush=True)
 
     if merge_result.returncode != 0:
         raise RuntimeError(
@@ -179,4 +201,22 @@ def run_facefusion(
     if output_video.exists():
         output_video.unlink()
 
+    total_elapsed = time.perf_counter() - total_start
+    print(f"TIEMPO TOTAL: {total_elapsed:.2f} segundos", flush=True)
+
     return str(final_output)
+
+
+def run_facefusion(
+    source_image: str,
+    target_video: str,
+    progress_id: str | None = None,
+):
+    if progress_id and is_cancelled(progress_id):
+        raise RuntimeError("Generación cancelada por el usuario")
+
+    return _run_facefusion(
+        source_image=source_image,
+        target_video=target_video,
+        progress_id=progress_id,
+    )

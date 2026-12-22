@@ -13,3 +13,19 @@ __pycache__/
 storage/outputs/
 storage/uploads/
 *.swp
+# Entornos virtuales
+billing-venv/
+
+# Archivos de respaldo
+*.bak
+*.backup
+*.save
+*.nvenc
+
+entorno_actual.txt
+
+# Base de datos local de trabajos
+data/
+
+# Videos temporales de procesamiento
+storage/videos/

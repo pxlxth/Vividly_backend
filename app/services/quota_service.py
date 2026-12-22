@@ -18,7 +18,7 @@ def get_user_plan(user_id: str) -> str:
 
 def reserve_video(user_id: str, job_id: str) -> bool:
     response = supabase.rpc(
-        "reserve_video_quota",
+        "reserve_video_access",
         {
             "p_user_id": user_id,
             "p_job_id": job_id,
@@ -28,8 +28,27 @@ def reserve_video(user_id: str, job_id: str) -> bool:
     return response.data is True
 
 
-def refund_video(user_id: str, job_id: str):
-    # No devolver automáticamente la cuota:
-    # la política definida consume el cupo cuando comienza
-    # la generación, incluso si falla o se cancela.
-    pass
+def complete_video(user_id: str, job_id: str) -> bool:
+    response = supabase.rpc(
+        "finish_video_reservation",
+        {
+            "p_user_id": user_id,
+            "p_job_id": job_id,
+            "p_refund": False,
+        },
+    ).execute()
+
+    return response.data is True
+
+
+def refund_video(user_id: str, job_id: str) -> bool:
+    response = supabase.rpc(
+        "finish_video_reservation",
+        {
+            "p_user_id": user_id,
+            "p_job_id": job_id,
+            "p_refund": True,
+        },
+    ).execute()
+
+    return response.data is True

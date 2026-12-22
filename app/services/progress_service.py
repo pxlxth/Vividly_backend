@@ -1,18 +1,21 @@
 from threading import Lock
+from datetime import datetime, timezone
 
 _progress = {}
 _lock = Lock()
 
 
-def start_progress(job_id: str):
+def start_progress(job_id: str, user_id: str = None):
     with _lock:
         _progress[job_id] = {
             "job_id": job_id,
+            "user_id": str(user_id) if user_id is not None else None,
             "status": "processing",
             "progress": 0,
             "message": "Iniciando generación",
             "video_url": None,
             "error": None,
+            "finished_at": None,
         }
 
 
@@ -50,7 +53,7 @@ def finish_progress(
             )
             current["video_url"] = video_url
             current["error"] = error
-
+            current["finished_at"] = datetime.now(timezone.utc).timestamp()
 
 def cancel_progress(job_id: str) -> bool:
     with _lock:
@@ -76,3 +79,29 @@ def get_progress(job_id: str):
     with _lock:
         item = _progress.get(job_id)
         return item.copy() if item else None
+
+
+def get_expired_video_jobs(retention_seconds: int):
+    import time
+
+    now = time.time()
+    expired = []
+
+    with _lock:
+        for job_id, current in _progress.items():
+            if (
+                current["status"] == "completed"
+                and current.get("video_url")
+                and current.get("finished_at") is not None
+                and not current.get("video_cleaned", False)
+                and now - current["finished_at"] >= retention_seconds
+            ):
+                expired.append((job_id, current["video_url"]))
+
+    return expired
+
+
+def mark_video_cleaned(job_id: str):
+    with _lock:
+        if job_id in _progress:
+            _progress[job_id]["video_cleaned"] = True
